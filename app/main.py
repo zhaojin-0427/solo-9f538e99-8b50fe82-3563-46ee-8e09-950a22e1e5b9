@@ -21,11 +21,17 @@ from .demo import DEMO_CONTRADICTION, DEMO_REGISTRY, DEMO_REPORTS
 from .engine import (
     STATUS_ACTIVE,
     STATUS_REJECTED,
-    Component,
     TestRecord,
-    build_diagnosis_payload,
     enumerate_feasible,
     find_conflict_core,
+)
+from .snapshot import (
+    DiagnosisComputeError,
+    SnapshotRegistryMissing,
+    StateSnapshot,
+    compute_diagnosis,
+    load_snapshot,
+    read_diagnosis_snapshot,
 )
 from .schemas import (
     DiagnosisOut,
@@ -39,7 +45,7 @@ from .schemas import (
 )
 
 APP_TITLE = "展柜灯条复检诊断 API"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_DESCRIPTION = """
 布展员在展柜前遇到「灯条插上不亮」时，用本服务登记至多 12 条灯条与 12 个
 低压插口（两类故障件数上限各 ≤ 2），逐条上报**实际试过的一对**及其亮灭结果：
@@ -52,6 +58,13 @@ APP_DESCRIPTION = """
 误报可撤回（撤回后自动重判）。存在待查件时，给出下一对推荐试法，
 并分别预览「亮」「灭」两种结果下能新确认好坏的部件；若不存在
 两种结果都能排除组合的试法，会说明原因。
+
+**并发一致性**：每次诊断都在一个只读快照事务内取齐同一时点已入账的
+部件、故障上限与试验记录，回包内判定、推荐与有效记录清单必然自洽，
+并带 `state_version` 标明对应时点；上报/撤回成功时回包给出本笔刚入账
+时点的完整诊断。诊断（含推荐）计算在写锁之外进行，计算期间其它合法
+上报/撤回仍可先入账；若计算异常，错误体 `details.posted` 明确本笔
+是否已入账（true=已入账请重查诊断，false=已回滚不留改动）。
 
 数据持久化在 SQLite（容器内 `/data/inspection.db`，Compose 已挂载卷）。
 在 `/docs` 中可按「登记 → 换插上报 → 查看诊断/推荐 → 矛盾退回 → 撤回重判」
@@ -114,6 +127,17 @@ TEST_BODY_EXAMPLES = {
     },
 }
 
+WITHDRAW_BODY_EXAMPLES = {
+    "false-report": {
+        "summary": "撤回一条误报记录",
+        "value": {"reason": "现场核对为误记，实际灯亮却记成了灯灭"},
+    },
+    "contact-jitter": {
+        "summary": "接触不良导致的误记",
+        "value": {"reason": "复核为插口接触不良，并非灯条故障"},
+    },
+}
+
 
 class APIError(Exception):
     """统一业务错误，渲染为 {"error": {"code", "message", "details"}}。"""
@@ -158,30 +182,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def get_db() -> Database:
         return app.state.db
 
+    def _read_gate(stage: str) -> None:
+        """测试拦截点（默认空操作）：可在快照读取/诊断计算前后制造交错。"""
+        gate = getattr(app.state, "read_gate", None)
+        if gate is not None:
+            gate(stage)
+
+    def _write_gate(stage: str) -> None:
+        gate = getattr(app.state, "write_gate", None)
+        if gate is not None:
+            gate(stage)
+
     # ------------------------------------------------------------------
     # 辅助
     # ------------------------------------------------------------------
 
-    def _load_diagnosis(conn) -> dict[str, Any]:
-        reg = dbmod.get_registry(conn)
-        if reg is None:
+    def _diagnosis_from_snapshot(snapshot: StateSnapshot) -> dict[str, Any]:
+        """锁外基于已入账快照计算诊断，统一翻译推荐计算异常。"""
+        try:
+            return compute_diagnosis(snapshot, gate=_read_gate)
+        except DiagnosisComputeError as exc:
             raise APIError(
-                404, "REGISTRY_NOT_FOUND",
-                "尚未登记灯条与插口，请先调用 POST /api/registry 或 POST /api/demo/seed。",
-            )
-        light_rows = dbmod.list_components(conn, "lights")
-        socket_rows = dbmod.list_components(conn, "sockets")
-        lights = [Component(r["id"], r["label"]) for r in light_rows]
-        sockets = [Component(r["id"], r["label"]) for r in socket_rows]
-        engine_records = dbmod.list_engine_records(conn)
-        payload = build_diagnosis_payload(
-            lights, sockets,
-            reg["max_faulty_lights"], reg["max_faulty_sockets"],
-            engine_records,
-        )
-        active_rows = dbmod.list_records(conn, status=STATUS_ACTIVE, limit=100000)
-        payload["active_records"] = [record_to_dict(r) for r in active_rows]
-        return payload
+                500, "DIAGNOSIS_COMPUTE_FAILED",
+                "本笔改动已入账，但基于入账后快照计算诊断/推荐时出现异常；"
+                "数据本身已按有效试验与故障上限校验通过，请重新调用 "
+                "GET /api/diagnosis 获取最新判定。",
+                {
+                    "posted": True,
+                    "state_version": snapshot.state_version,
+                    "hint": "GET /api/diagnosis",
+                    "detail": str(exc.__cause__ or exc),
+                },
+            ) from exc
 
     def _registry_view(conn) -> dict[str, Any]:
         reg = dbmod.get_registry(conn)
@@ -202,6 +234,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     def _perform_withdraw(db: Database, record_id: int,
                            reason: str | None) -> dict[str, Any]:
+        # 写锁内只做状态校验、撤回入账、版本号 +1 与同点快照采集；
+        # 诊断（含推荐）在锁外计算，期间其它合法上报/撤回仍可先入账。
         with db.transaction() as conn:
             row = dbmod.get_record(conn, record_id)
             if row is None:
@@ -214,9 +248,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     {"record_id": record_id, "status": row["status"]},
                 )
             dbmod.mark_withdrawn(conn, record_id, reason)
-            diagnosis = _load_diagnosis(conn)
+            new_version = dbmod.bump_state_version(conn)
+            try:
+                snapshot = load_snapshot(conn)
+            except Exception as exc:
+                # 提交前采集快照失败：撤回随事务回滚，记录保持 active
+                raise APIError(
+                    500, "DIAGNOSIS_SNAPSHOT_FAILED",
+                    "撤回在入账过程中读取诊断快照失败；本笔未入账，记录仍为有效"
+                    "状态，未发生任何改动，请稍后重试。",
+                    {"posted": False, "record_id": record_id,
+                     "detail": str(exc)},
+                ) from exc
+            assert snapshot.state_version == new_version
             updated = dbmod.get_record(conn, record_id)
-            return {"record": record_to_dict(updated), "diagnosis": diagnosis}
+            record_view = record_to_dict(updated)
+        # 事务已提交：本笔撤回已入账；以下计算不再持有写锁。
+        diagnosis = _diagnosis_from_snapshot(snapshot)
+        return {"record": record_view, "diagnosis": diagnosis}
 
     # ------------------------------------------------------------------
     # 系统 / 首页
@@ -266,7 +315,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 lights=lights,
                 sockets=sockets,
             )
-            return _load_diagnosis(conn)
+            dbmod.bump_state_version(conn)
+            try:
+                snapshot = load_snapshot(conn)
+            except Exception as exc:
+                # 入账前的读取异常：事务随后回滚，不留本笔改动
+                raise APIError(
+                    500, "DIAGNOSIS_SNAPSHOT_FAILED",
+                    "登记已通过校验，但在入账过程中读取诊断快照失败；本笔未入账，"
+                    "数据未发生任何改动，请稍后重试。",
+                    {"posted": False, "detail": str(exc)},
+                ) from exc
+        return _diagnosis_from_snapshot(snapshot)
 
     @app.post(
         "/api/registry/reset",
@@ -288,7 +348,17 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 lights=lights,
                 sockets=sockets,
             )
-            return _load_diagnosis(conn)
+            dbmod.bump_state_version(conn)
+            try:
+                snapshot = load_snapshot(conn)
+            except Exception as exc:
+                raise APIError(
+                    500, "DIAGNOSIS_SNAPSHOT_FAILED",
+                    "重新登记在入账过程中读取诊断快照失败；本笔未入账，"
+                    "原有数据保持不变，请稍后重试。",
+                    {"posted": False, "detail": str(exc)},
+                ) from exc
+        return _diagnosis_from_snapshot(snapshot)
 
     @app.get("/api/registry", response_model=RegistryViewOut, tags=["登记"],
              summary="查看当前登记")
@@ -316,7 +386,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 lights=lights,
                 sockets=sockets,
             )
-            return _load_diagnosis(conn)
+            dbmod.bump_state_version(conn)
+            snapshot = load_snapshot(conn)
+        return _diagnosis_from_snapshot(snapshot)
 
     @app.get("/api/demo/script", tags=["演示"],
              summary="查看 /docs 演示叙述中推荐的上报步骤（只读说明）")
@@ -354,13 +426,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
             404: {"description": "未登记或部件不存在"},
             409: {"description": "同对已有有效记录，或记录与现有约束/上限矛盾被退回"},
             422: {"description": "参数校验失败"},
+            500: {"description": "诊断快照/推荐计算异常；details.posted=true 表示本笔已入账，请重查诊断"},
         },
     )
     def submit_test(
         body: TestReportIn,
         db: Database = Depends(get_db),
     ) -> dict[str, Any]:
-        conflict_error: APIError | None = None
+        # 写锁内：校验 -> 按“当前已入账的有效记录 + 故障上限”核对 ->
+        # 入账（active 或 rejected 留痕）-> 版本号 +1 -> 取同一时点快照。
         with db.transaction() as conn:
             reg = dbmod.get_registry(conn)
             if reg is None:
@@ -402,50 +476,85 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
 
             if feasible:
+                # 入账时已按有效试验与故障上限核对通过，作为 active 入库。
                 record_id = dbmod.insert_record(
                     conn, light_id=body.light_id, socket_id=body.socket_id,
                     result=body.result, status=STATUS_ACTIVE, note=body.note)
-                diagnosis = _load_diagnosis(conn)
+                new_version = dbmod.bump_state_version(conn)
+                try:
+                    snapshot = load_snapshot(conn)
+                except Exception as exc:
+                    # 提交前采集快照失败：事务回滚，本笔不留任何改动
+                    raise APIError(
+                        500, "DIAGNOSIS_SNAPSHOT_FAILED",
+                        "上报已通过有效试验与故障上限核对，但在入账过程中读取诊断"
+                        "快照失败；本笔未入账，未留下任何改动，请稍后重试。",
+                        {"posted": False, "detail": str(exc)},
+                    ) from exc
+                assert snapshot.state_version == new_version
                 row = dbmod.get_record(conn, record_id)
-                return {"record": record_to_dict(row), "diagnosis": diagnosis}
+                record_view = record_to_dict(row)
+                outcome = "accepted"
+                # 测试注入点：提交前（仍持写锁）的确定性交错位置。
+                _write_gate("before_commit")
+            else:
+                # 矛盾：先把退回上报留痕为 rejected（不参与推理），
+                # 冲突核心所需的枚举在锁外进行，避免长占写锁。
+                rejected_id = dbmod.insert_record(
+                    conn, light_id=body.light_id, socket_id=body.socket_id,
+                    result=body.result, status=STATUS_REJECTED,
+                    note=body.note,
+                )
+                dbmod.bump_state_version(conn)
+                conflict_inputs = {
+                    "light_ids": light_ids,
+                    "socket_ids": socket_ids,
+                    "cap_l": reg["max_faulty_lights"],
+                    "cap_s": reg["max_faulty_sockets"],
+                    "records": all_records,
+                    "candidate": candidate,
+                    "rejected_id": rejected_id,
+                }
+                outcome = "rejected"
+        # 事务已提交（写锁已释放），以下计算期间其它合法上报/撤回仍可先入账。
 
-            # 矛盾：求极小冲突核心，并把这次退回的上报留痕为 rejected。
-            core = find_conflict_core(
-                light_ids, socket_ids,
-                reg["max_faulty_lights"], reg["max_faulty_sockets"],
-                all_records, candidate,
-            )
-            rejected_id = dbmod.insert_record(
-                conn, light_id=body.light_id, socket_id=body.socket_id,
-                result=body.result, status=STATUS_REJECTED,
-                note=body.note,
-            )
-            core_view = [
-                {"id": r.id, "light_id": r.light_id, "socket_id": r.socket_id,
-                 "result": r.result, "status": r.status}
-                for r in core
-            ]
-            conflicting_ids = [r.id for r in core if r.id is not None]
-            conflict_error = APIError(
-                409, "CONTRADICTORY_RECORD",
-                "该记录与现有有效记录及故障件数上限矛盾，已退回且不计入复检判定。"
-                "请核对实际亮灭、部件编号或故障上限；若某条历史记录为误报，可撤回后再试。",
-                {
-                    "submitted": {
-                        "light_id": body.light_id,
-                        "socket_id": body.socket_id,
-                        "result": body.result,
-                    },
-                    "rejected_record_id": rejected_id,
-                    "conflicting_record_ids": conflicting_ids,
-                    "conflict_core": core_view,
-                    "max_faulty_lights": reg["max_faulty_lights"],
-                    "max_faulty_sockets": reg["max_faulty_sockets"],
+        if outcome == "accepted":
+            # 回包给出“本笔刚入账时”的完整诊断（与本笔同一时点快照）。
+            diagnosis = _diagnosis_from_snapshot(snapshot)
+            return {"record": record_view, "diagnosis": diagnosis}
+
+        # 矛盾路径：锁外求极小冲突核心并组装 409；留痕已提交，不受影响。
+        core = find_conflict_core(
+            conflict_inputs["light_ids"],
+            conflict_inputs["socket_ids"],
+            conflict_inputs["cap_l"],
+            conflict_inputs["cap_s"],
+            conflict_inputs["records"],
+            conflict_inputs["candidate"],
+        )
+        core_view = [
+            {"id": r.id, "light_id": r.light_id, "socket_id": r.socket_id,
+             "result": r.result, "status": r.status}
+            for r in core
+        ]
+        conflicting_ids = [r.id for r in core if r.id is not None]
+        raise APIError(
+            409, "CONTRADICTORY_RECORD",
+            "该记录与现有有效记录及故障件数上限矛盾，已退回且不计入复检判定。"
+            "请核对实际亮灭、部件编号或故障上限；若某条历史记录为误报，可撤回后再试。",
+            {
+                "submitted": {
+                    "light_id": body.light_id,
+                    "socket_id": body.socket_id,
+                    "result": body.result,
                 },
-            )
-        # 事务块正常退出，rejected 留痕已提交；再把矛盾作为 409 返回。
-        assert conflict_error is not None
-        raise conflict_error
+                "rejected_record_id": conflict_inputs["rejected_id"],
+                "conflicting_record_ids": conflicting_ids,
+                "conflict_core": core_view,
+                "max_faulty_lights": conflict_inputs["cap_l"],
+                "max_faulty_sockets": conflict_inputs["cap_s"],
+            },
+        )
 
     @app.get("/api/records", response_model=list[RecordOut], tags=["检测记录"],
              summary="查询检测记录（可按状态/部件过滤）")
@@ -477,7 +586,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/records/{record_id}/withdraw",
               response_model=WithdrawResponse, tags=["检测记录"],
-              summary="撤回一条有效（误报）记录，撤回后自动重判")
+              summary="撤回一条有效（误报）记录，撤回后自动重判",
+              openapi_extra=_json_request_body_extra(
+                  "WithdrawIn", WITHDRAW_BODY_EXAMPLES),
+              responses={
+                  404: {"description": "记录不存在"},
+                  409: {"description": "记录不是有效(active)状态，无法撤回"},
+                  500: {"description": "入账或诊断计算异常（details.posted 标明是否已入账）"},
+              })
     def withdraw_record(
         record_id: int,
         body: WithdrawIn | None = Body(default=None),
@@ -498,10 +614,21 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # ------------------------------------------------------------------
 
     @app.get("/api/diagnosis", response_model=DiagnosisOut, tags=["复检诊断"],
-             summary="获取综合判定与下一对推荐")
+             summary="获取综合判定与下一对推荐（同一时点快照）")
     def diagnosis(db: Database = Depends(get_db)) -> dict[str, Any]:
-        with db.read_connection() as conn:
-            return _load_diagnosis(conn)
+        # 整个查询运行在一个只读快照事务内：部件、故障上限、试验记录与
+        # 有效记录清单必定来自同一个已提交时点，不会读到“半新半旧”。
+        _read_gate("before_snapshot")
+        try:
+            snapshot = read_diagnosis_snapshot(db)
+        except SnapshotRegistryMissing:
+            raise APIError(
+                404, "REGISTRY_NOT_FOUND",
+                "尚未登记灯条与插口，请先调用 POST /api/registry 或 POST /api/demo/seed。",
+            )
+        _read_gate("after_snapshot")
+        # 计算在快照事务之外、基于不可变快照进行；期间其它写可正常入账。
+        return _diagnosis_from_snapshot(snapshot)
 
     return app
 
@@ -596,7 +723,7 @@ async function refreshBoard() {
       body.innerHTML = '请先到 <a href="/docs">/docs</a> 调用 <code>POST /api/demo/seed</code>。';
       return;
     }
-    status.textContent = `（可行故障组合 ${d.feasible_assignment_count} 种 · 有效记录 ${d.counts.active_records} 条）`;
+    status.textContent = `（状态版本 v${d.state_version} · 可行故障组合 ${d.feasible_assignment_count} 种 · 有效记录 ${d.counts.active_records} 条）`;
     const rows = d.components.map(c =>
       `<tr><td>${c.kind === 'light' ? '灯条' : '插口'}</td><td>${c.id}</td><td>${c.label}</td>` +
       `<td class="${c.verdict}">${ {good:'确定好',bad:'确定坏',pending:'待查'}[c.verdict] }</td></tr>`).join('');

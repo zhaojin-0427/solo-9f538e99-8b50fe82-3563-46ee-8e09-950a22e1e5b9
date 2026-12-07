@@ -200,6 +200,11 @@ class CountsOut(BaseModel):
 
 
 class DiagnosisOut(BaseModel):
+    state_version: int = Field(
+        ...,
+        description="本诊断对应的数据状态版本：每笔已入账写操作 +1；"
+        "同一回包内的部件、上限、判定、推荐与有效记录清单都来自该时点",
+    )
     max_faulty_lights: int
     max_faulty_sockets: int
     counts: CountsOut

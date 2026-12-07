@@ -67,6 +67,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_records_active_pair
 
 CREATE INDEX IF NOT EXISTS ix_records_status ON records (status);
 CREATE INDEX IF NOT EXISTS ix_records_pair ON records (light_id, socket_id);
+
+-- 单行状态元数据：state_version 随每笔已入账写操作 +1，
+-- 诊断快照携带该版本，调用方可核对“本回包对应哪个时点”。
+CREATE TABLE IF NOT EXISTS state_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state_version INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO state_meta (id, state_version)
+VALUES (1, 0)
+ON CONFLICT(id) DO NOTHING;
 """
 
 
@@ -120,6 +131,26 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def snapshot_read(self) -> Iterator[sqlite3.Connection]:
+        """只读快照事务：事务内所有 SELECT 看到同一个已提交时点。
+
+        SQLite（含 WAL）的 deferred 事务在第一条读语句时取得读快照，
+        事务期间其它连接的提交不会改变本连接看到的数据；读不阻塞写、
+        写也不阻塞读。诊断查询必须整体运行在该事务内，避免把不同时点
+        的部件、上限与记录拼成一份自相矛盾的结果。
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN DEFERRED")
+            yield conn
+            conn.rollback()  # 纯读事务，rollback 仅用于结束事务、释放快照
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
 
 # ---------------------------------------------------------------------------
 # 行映射
@@ -157,6 +188,23 @@ FROM records r
 LEFT JOIN lights l ON l.id = r.light_id
 LEFT JOIN sockets s ON s.id = r.socket_id
 """
+
+
+# ---------------------------------------------------------------------------
+# 状态版本
+# ---------------------------------------------------------------------------
+
+def get_state_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT state_version FROM state_meta WHERE id = 1").fetchone()
+    return int(row["state_version"])
+
+
+def bump_state_version(conn: sqlite3.Connection) -> int:
+    """在写事务内把状态版本 +1，返回新版本号（仅在事务提交后对外可见）。"""
+    conn.execute(
+        "UPDATE state_meta SET state_version = state_version + 1 WHERE id = 1"
+    )
+    return get_state_version(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +256,15 @@ def get_record(conn: sqlite3.Connection, record_id: int) -> sqlite3.Row | None:
     return conn.execute(
         RECORD_SELECT_WITH_LABELS + " WHERE r.id = ?", (record_id,)
     ).fetchone()
+
+
+def list_active_records_with_labels(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """有效记录（带部件名），按 id 升序；用于诊断快照的有效记录清单。"""
+    return conn.execute(
+        RECORD_SELECT_WITH_LABELS
+        + " WHERE r.status = ? ORDER BY r.id",
+        (STATUS_ACTIVE,),
+    ).fetchall()
 
 
 def list_engine_records(conn: sqlite3.Connection) -> list[TestRecord]:
