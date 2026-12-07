@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+__pycache__
+**/__pycache__
+.pytest_cache
+.mypy_cache
+data
+*.db
+*.db-wal
+*.db-shm
+tests
+scripts
+*.log
+.DS_Store
+.vscode
+.idea

@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# SQLite 数据文件（Compose 绑定挂载 ./data）
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.journal
+
+# 日志与系统文件
+*.log
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
